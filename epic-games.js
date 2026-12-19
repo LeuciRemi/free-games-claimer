@@ -207,7 +207,12 @@ try {
     // click Continue if 'This game contains mature content recommended only for ages 18+'
     if (await page.locator('button:has-text("Continue")').count() > 0) {
       console.log('  This game contains mature content recommended only for ages 18+');
-      if (await page.locator('[data-testid="AgeSelect"]').count()) {
+      if (await page.locator('[role="combobox"][aria-label="Month"]').count()) { // new age gate (10/2026): MM/DD/YYYY comboboxes (PR #598)
+        for (const [label, value] of [['Month', '01'], ['Day', '01'], ['Year', '1987']]) {
+          await page.locator(`[role="combobox"][aria-label="${label}"]`).click();
+          await page.getByRole('option', { name: value, exact: true }).click();
+        }
+      } else if (await page.locator('[data-testid="AgeSelect"]').count()) {
         console.error('  Got "To continue, please provide your date of birth" - This shouldn\'t happen due to cookie set above. Please report to https://github.com/vogler/free-games-claimer/issues/275');
         await page.locator('#month_toggle').click();
         await page.locator('#month_menu li:has-text("01")').click();
@@ -216,7 +221,8 @@ try {
         await page.locator('#year_toggle').click();
         await page.locator('#year_menu li:has-text("1987")').click();
       }
-      await page.click('button:has-text("Continue")', { delay: 111 });
+      await page.click('button:has-text("Continue"):not([disabled])', { delay: 111, timeout: 10000 }).catch(_ => { }); // PR #598: the gate may close by itself
+      await page.locator('[role="combobox"][aria-label="Month"]').waitFor({ state: 'detached', timeout: 15000 }).catch(_ => { });
       await page.waitForTimeout(2000);
     }
 
@@ -277,8 +283,16 @@ try {
       }).catch(_ => { });
 
       // it then creates an iframe for the purchase
-      await page.waitForSelector(CHECKOUT_IFRAME_SELECTOR); // TODO needed?
-      const iframe = page.frameLocator(CHECKOUT_IFRAME_SELECTOR);
+      // PR #598: a cached display name may make Epic redirect to its login page instead
+      await Promise.race([
+        page.waitForSelector(CHECKOUT_IFRAME_SELECTOR),
+        page.waitForURL(/epicgames\.com\/id\/login/),
+      ]);
+      if (page.url().includes('/id/login')) {
+        console.error('  Session expired: Epic asks to sign in again before claiming.');
+        throw new Error('epic-games session expired (redirected to /id/login on Get)');
+      }
+      const iframe = page.frameLocator(CHECKOUT_IFRAME_SELECTOR).first();
       // skip game if unavailable in region, https://github.com/vogler/free-games-claimer/issues/46 TODO check games for account's region
       if (await iframe.locator(':has-text("unavailable in your region")').count() > 0) {
         console.error('  This product is unavailable in your region!');

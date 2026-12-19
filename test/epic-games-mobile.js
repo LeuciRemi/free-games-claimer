@@ -12,10 +12,12 @@ const claim = { purchaseType: 'Claim', price: { decimalPrice: 0 } };
 const purchase = { purchaseType: 'Purchase', price: { decimalPrice: 0 } };
 
 test('only returns offers with a zero price and Claim on the same purchase option', async () => {
+  const game = offer('free', purchase, claim);
+  game.content.title = 'Free Game';
   const page = pageWith({ data: [
     { type: 'featured', offers: [offer('featured', claim)] },
     freeGame(
-      offer('free', purchase, claim),
+      game,
       offer('purchase', purchase),
       offer('paid', { purchaseType: 'Claim', price: { decimalPrice: 4.79 } }, purchase),
       offer('missing-price', { purchaseType: 'Claim' }),
@@ -23,7 +25,7 @@ test('only returns offers with a zero price and Claim on the same purchase optio
   ] });
 
   assert.deepEqual(await getPlatformGames(page, 'android'), [
-    { title: 'free', url: 'https://store.epicgames.com/en-US/p/free' },
+    { title: 'Free Game', url: 'https://store.epicgames.com/en-US/p/free' },
   ]);
 });
 
@@ -37,12 +39,14 @@ test('keeps valid games across all freeGame topics despite malformed entries', a
       null, {}, { content: { purchase: [claim] } }, offer('  ', claim),
       { content: { mapping: { slug: 'invalid' }, purchase: {} } },
       offer('second', null, claim),
+      { content: { title: {}, mapping: { slug: 'untitled' }, purchase: [claim] } },
     ),
   ] });
 
   assert.deepEqual(await getPlatformGames(page, 'ios'), [
     { title: 'first', url: 'https://store.epicgames.com/en-US/p/first' },
     { title: 'second', url: 'https://store.epicgames.com/en-US/p/second' },
+    { title: 'untitled', url: 'https://store.epicgames.com/en-US/p/untitled' },
   ]);
   assert.match(warn.mock.calls[0].arguments.join(' '), /ios.*offer/);
 });

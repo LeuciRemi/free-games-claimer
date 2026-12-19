@@ -59,13 +59,14 @@ export const getPlatformGames = async (page, platform = 'android') => {
     }
     for (const offer of offers) {
       const content = offer?.content;
-      const slug = content?.mapping?.slug;
-      if (typeof slug !== 'string' || !slug.trim() || !Array.isArray(content.purchase)) {
+      const slug = typeof content?.mapping?.slug === 'string' ? content.mapping.slug.trim() : '';
+      if (!slug || !Array.isArray(content.purchase)) {
         console.warn(`Epic mobile (${platform}): skipping offer with invalid slug or purchase options.`);
         continue;
       }
       if (content.purchase.some(isFreeClaim)) {
-        games.push({ title: content.title, url: `https://store.epicgames.com/en-US/p/${slug.trim()}` });
+        const title = typeof content.title === 'string' ? content.title.trim() : '';
+        games.push({ title: title || slug, url: `https://store.epicgames.com/en-US/p/${slug}` });
       }
     }
   }
@@ -88,4 +89,18 @@ export const getMobileGames = async (context, onError = console.error) => {
   } finally {
     await page.close();
   }
+};
+
+// A promotion can expire between discovery and visiting the product page.
+const mobileClaimText = /^\s*(get|claim|add\s+to\s+library)\s*$/i;
+
+export const getMobileButton = async buttons => {
+  // Patchright's .first() throws when the button is still loading.
+  const button = buttons.filter({ visible: true, hasText: /\S/, hasNotText: /^\s*loading\b/i });
+  const btnText = (await button.innerText()).trim().replace(/\s+/g, ' ').toLowerCase();
+  if (btnText !== 'in library' && !mobileClaimText.test(btnText)) {
+    throw new Error(`Unexpected mobile purchase button "${btnText}"`);
+  }
+  // Keep the text check on the locator in case the button changes before the click.
+  return { btnText, purchaseBtn: button.filter({ hasText: mobileClaimText }) };
 };

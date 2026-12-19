@@ -1,9 +1,16 @@
 // following https://github.com/vogler/free-games-claimer/issues/474
 
-const get = async (page, platform = 'android') => { // or ios
-  await page.goto(`https://egs-platform-service.store.epicgames.com/api/v2/public/discover/home?count=10&country=DE&locale=en&platform=${platform}&start=0&store=EGS`);
-  const response = await page.innerText('body');
-  return JSON.parse(response);
+const discover = async (page, platform) => {
+  try {
+    const response = await page.goto(`https://egs-platform-service.store.epicgames.com/api/v2/public/discover/home?count=10&country=DE&locale=en&platform=${platform}&start=0&store=EGS`);
+    const status = response?.status();
+    if (status >= 400) throw new Error(`HTTP ${status}`);
+    return JSON.parse(await page.innerText('body'));
+  } catch (error) {
+    // JSON.parse errors can include the contents of an HTML error page.
+    const reason = error instanceof SyntaxError ? 'non-JSON response' : error.message;
+    throw new Error(`Epic mobile (${platform}): ${reason} from discover/home.`);
+  }
 };
 
 // $ jq '.data[].topicId' -r
@@ -34,24 +41,51 @@ const get = async (page, platform = 'android') => { // or ios
 //   }
 // }
 
-const url = s => `https://store.epicgames.com/en-US/p/${s}`;
+const isFreeClaim = option => option?.purchaseType === 'Claim' && option.price?.decimalPrice === 0;
 
-export const getPlatformGames = async (page, platform) => {
-  const json = await get(page, platform);
-  const free_game = json.data.filter(x => x.type == 'freeGame')[0];
-  // console.log(free_game);
-  return free_game.offers.map(offer => {
-    const c = offer.content;
-    // console.log(c.purchase)
-    return { title: c.title, url: url(c.mapping.slug) };
-  });
+export const getPlatformGames = async (page, platform = 'android') => {
+  const json = await discover(page, platform);
+  const topics = Array.isArray(json?.data) ? json.data.filter(topic => topic?.type === 'freeGame') : [];
+  if (!topics.length) {
+    console.log(`Epic mobile (${platform}): no freeGame topic found.`);
+    return [];
+  }
+
+  const games = [];
+  for (const { offers } of topics) {
+    if (!Array.isArray(offers)) {
+      console.warn(`Epic mobile (${platform}): freeGame topic has no offers array.`);
+      continue;
+    }
+    for (const offer of offers) {
+      const content = offer?.content;
+      const slug = content?.mapping?.slug;
+      if (typeof slug !== 'string' || !slug.trim() || !Array.isArray(content.purchase)) {
+        console.warn(`Epic mobile (${platform}): skipping offer with invalid slug or purchase options.`);
+        continue;
+      }
+      if (content.purchase.some(isFreeClaim)) {
+        games.push({ title: content.title, url: `https://store.epicgames.com/en-US/p/${slug.trim()}` });
+      }
+    }
+  }
+  if (!games.length) console.log(`Epic mobile (${platform}): no zero-price Claim offers in freeGame topics.`);
+  return games;
 };
 
-export const getMobileGames = async context => {
+export const getMobileGames = async (context, onError = console.error) => {
   const page = await context.newPage();
-  const r = [...await getPlatformGames(page, 'android'), ...await getPlatformGames(page, 'ios')];
-  await page.close();
-  return r;
+  const games = [];
+  try {
+    for (const platform of ['android', 'ios']) {
+      try {
+        games.push(...await getPlatformGames(page, platform));
+      } catch (error) {
+        onError(error.message);
+      }
+    }
+    return games;
+  } finally {
+    await page.close();
+  }
 };
-
-// console.log(await getGames());

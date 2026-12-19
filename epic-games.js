@@ -166,8 +166,13 @@ try {
   // https://egs-platform-service.store.epicgames.com/api/v2/public/discover/home?count=10&country=DE&locale=en&platform=android&start=0&store=EGS
   if (cfg.eg_mobile) {
     console.log('Including mobile games...');
-    const mobileGames = await getMobileGames(context);
-    urls.push(...mobileGames.map(x => x.url));
+    const mobileGames = await getMobileGames(context, message => {
+      console.error(message);
+      process.exitCode ||= 1; // still claim games from the other platform and desktop
+    });
+    for (const { url } of mobileGames) {
+      if (!urls.includes(url)) urls.push(url);
+    }
   }
 
   console.log('Free games:', urls);

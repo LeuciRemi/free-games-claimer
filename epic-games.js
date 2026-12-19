@@ -284,13 +284,34 @@ try {
 
       // it then creates an iframe for the purchase
       // PR #598: a cached display name may make Epic redirect to its login page instead
-      await Promise.race([
-        page.waitForSelector(CHECKOUT_IFRAME_SELECTOR),
-        page.waitForURL(/epicgames\.com\/id\/login/),
-      ]);
-      if (page.url().includes('/id/login')) {
+      // Promise.any: the losing waiter times out later without an unhandled rejection
+      const outcome = await Promise.any([
+        page.waitForSelector(CHECKOUT_IFRAME_SELECTOR).then(() => 'checkout'),
+        page.waitForURL(/epicgames\.com\/id\/login/).then(() => 'login'),
+      ]).catch(() => 'timeout');
+      if (outcome == 'login') {
         console.error('  Session expired: Epic asks to sign in again before claiming.');
         throw new Error('epic-games session expired (redirected to /id/login on Get)');
+      }
+      if (outcome == 'timeout') {
+        // 2026-12: Epic adds some mobile games (Horn Android/iOS) on Get without any checkout page
+        await page.reload();
+        await page.waitForFunction(
+          sel => {
+            const btn = document.querySelector(sel);
+            return btn && (/[ei]/i).test(btn.textContent) && btn.textContent != 'Loading';
+          },
+          BUY_BUTTON_SELECTOR,
+        );
+        const textAfter = (await page.locator(BUY_BUTTON_SELECTOR).first().innerText()).toLowerCase();
+        if (textAfter != 'in library') throw new Error(`epic-games: no checkout page after clicking ${btnText}, button now reads "${textAfter}"`);
+        game.status = notify_game.status = 'claimed';
+        game.time = datetime();
+        console.log('  Added to library without checkout page. Claimed successfully!');
+        const p = screenshot(`${game_id}.png`);
+        if (!existsSync(p)) await page.screenshot({ path: p, fullPage: false });
+        if (cfg.time) console.timeEnd('claim game');
+        continue;
       }
       const iframe = page.frameLocator(CHECKOUT_IFRAME_SELECTOR).first();
       // skip game if unavailable in region, https://github.com/vogler/free-games-claimer/issues/46 TODO check games for account's region

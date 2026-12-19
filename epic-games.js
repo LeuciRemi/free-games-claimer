@@ -13,16 +13,18 @@ const getGameUrls = async () => {
   // const body = await (await fetch(`https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?${params}`)).json();
   const body = await (await fetch('https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions')).json();
   const now = new Date();
-  const slug = ({ catalogNs, offerMappings, productSlug, urlSlug }) =>
-    catalogNs?.mappings?.find(m => m.pageType === 'productHome')?.pageSlug ?? catalogNs?.mappings?.[0]?.pageSlug
-    ?? offerMappings?.find(m => m.pageType === 'productHome')?.pageSlug ?? offerMappings?.[0]?.pageSlug
+  const slug = ({ catalogNs, offerMappings, productSlug, urlSlug }) => catalogNs?.mappings?.find(m => m.pageType === 'productHome')?.pageSlug
+    ?? catalogNs?.mappings?.[0]?.pageSlug
+    ?? offerMappings?.find(m => m.pageType === 'productHome')?.pageSlug
+    ?? offerMappings?.[0]?.pageSlug
     ?? productSlug?.replace(/\/home$/, '')
     ?? urlSlug;
   return (body.data?.Catalog?.searchStore?.elements ?? [])
-    .filter(e => e.promotions?.promotionalOffers?.some(({ promotionalOffers }) =>
-      promotionalOffers?.some(({ startDate, endDate, discountSetting }) =>
-        discountSetting?.discountPercentage === 0 && new Date(startDate) <= now && now <= new Date(endDate)
-      )
+    .filter(e => e.promotions?.promotionalOffers?.some(
+      ({ promotionalOffers }) => promotionalOffers?.some(
+        ({ startDate, endDate, discountSetting }) => discountSetting?.discountPercentage === 0
+          && new Date(startDate) <= now && now <= new Date(endDate),
+      ),
     ))
     .map(slug)
     .filter(Boolean)

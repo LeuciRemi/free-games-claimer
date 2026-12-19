@@ -47,7 +47,7 @@ export const getPlatformGames = async (page, platform) => {
   });
 };
 
-export const getMobileGames = async (context) => {
+export const getMobileGames = async context => {
   const page = await context.newPage();
   const r = [...await getPlatformGames(page, 'android'), ...await getPlatformGames(page, 'ios')];
   await page.close();

@@ -8,10 +8,11 @@ import { resolve, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, no
 import { cfg } from './src/config.js';
 import { getMobileButton, getMobileGames } from './src/epic-games-mobile.js';
 
-const getGameUrls = async () => {
-  // const params = new URLSearchParams({ locale: 'en-US', country: 'US', allowCountries: 'US' });
-  // const body = await (await fetch(`https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?${params}`)).json();
-  const body = await (await fetch('https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions')).json();
+const getGameUrls = async (country, body) => {
+  if (!body) {
+    const params = country ? `?${new URLSearchParams({ locale: 'en-US', country, allowCountries: country })}` : '';
+    body = await (await fetch(`https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions${params}`)).json();
+  }
   const now = new Date();
   const slug = ({ catalogNs, offerMappings, productSlug, urlSlug }) => catalogNs?.mappings?.find(m => m.pageType === 'productHome')?.pageSlug
     ?? catalogNs?.mappings?.[0]?.pageSlug
@@ -106,6 +107,13 @@ try {
     { name: 'HasAcceptedAgeGates', value: 'USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18', domain: 'store.epicgames.com', path: '/' }, // gets rid of 'To continue, please provide your date of birth', https://github.com/vogler/free-games-claimer/issues/275, USK number doesn't seem to matter, cookie from 'Fallout 3: Game of the Year Edition'
   ]);
 
+  // The page requests the promotions for the account's country; keep the response to reuse both.
+  const isPromotions = r => r.url().includes('/freeGamesPromotions') && r.ok();
+  let promotions;
+  page.on('response', r => {
+    if (isPromotions(r)) promotions = r;
+  });
+
   await page.goto(URL_CLAIM, { waitUntil: 'domcontentloaded' }); // 'domcontentloaded' faster than default 'load' https://playwright.dev/docs/api/class-page#page-goto
 
   if (cfg.time) console.timeEnd('startup');
@@ -120,6 +128,7 @@ try {
     if (cfg.novnc_port) console.info(`Open http://localhost:${cfg.novnc_port} to login inside the docker container.`);
     if (!cfg.debug) context.setDefaultTimeout(cfg.login_timeout); // give user some extra time to log in
     console.info(`Login timeout is ${cfg.login_timeout / 1000} seconds!`);
+    promotions = null; // discard pre-login response
     await page.goto(URL_LOGIN, { waitUntil: 'domcontentloaded' });
     if (cfg.eg_email && cfg.eg_password) console.info('Using email and password from environment.');
     else console.info('Press ESC to skip the prompts if you want to login in the browser (not possible in headless mode).');
@@ -168,13 +177,15 @@ try {
     await page.waitForURL(URL_CLAIM);
     if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
   }
+  promotions ??= await page.waitForResponse(isPromotions, { timeout: 5000 }).catch(() => null);
+  const country = promotions && new URL(promotions.url()).searchParams.get('country') || undefined;
   user = await page.locator('egs-navigation').getAttribute('displayname'); // 'null' if !isloggedin
-  console.log(`Signed in as ${user}`);
+  console.log(`Signed in as ${user}${country ? ` (${country})` : ''}`);
   db.data[user] ||= {};
   if (cfg.time) console.timeEnd('login');
   if (cfg.time) console.time('claim all games');
 
-  const urls = await getGameUrls();
+  const urls = await getGameUrls(country, await promotions?.json().catch(() => null));
   if (!urls.length) console.error('Seems like currently there are no free games available in your region...'); // see https://github.com/vogler/free-games-claimer/issues/210#issuecomment-1727420943
 
   // Free mobile games - https://github.com/vogler/free-games-claimer/issues/474
@@ -185,7 +196,7 @@ try {
     const mobileGames = await getMobileGames(context, message => {
       console.error(message);
       process.exitCode ||= 1; // still claim games from the other platform and desktop
-    });
+    }, country);
     for (const { url, title } of mobileGames) {
       if (urls.includes(url)) continue;
       mobileTitles.set(url, title);
@@ -211,16 +222,30 @@ try {
         game.existed.push(datetime());
       }
     }
-    if (game?.status == 'claimed') {
+    if (['claimed', 'existed', 'manual'].includes(game?.status)) {
       console.log('Already claimed, skipping:', url);
       if (cfg.time) console.timeEnd('claim game');
       return;
     }
     await page.goto(url); // , { waitUntil: 'domcontentloaded' });
     // The mobile age gate can hide the product controls until Continue is clicked.
-    let button;
-    if (mobile) await page.waitForSelector(`:is(${BUY_BUTTON_SELECTOR}, button:has-text("Continue")):visible`);
-    else button = await getPurchaseButton(page, mobile);
+    // A page that is unavailable in the account's region never shows them.
+    const state = await Promise.race([
+      page.waitForFunction(() => (/currently unavailable in your platform or region/i).test(document.body?.innerText ?? ''))
+        .then(() => ({ unavailable: true })),
+      mobile
+        ? page.waitForSelector(`:is(${BUY_BUTTON_SELECTOR}, button:has-text("Continue")):visible`).then(() => ({}))
+        : getPurchaseButton(page, mobile).then(button => ({ button })),
+    ]);
+    if (state.unavailable) {
+      console.error('  This content is currently unavailable in your platform or region:', url);
+      const title = mobileTitles.get(url) || game_id;
+      game = db.data[user][game_id] ??= { title, time: datetime(), url: page.url() };
+      game.status = 'unavailable-in-region';
+      notify_games.push({ title: game.title, url, status: game.status });
+      if (cfg.time) console.timeEnd('claim game');
+      return;
+    }
 
     // click Continue if 'This game contains mature content recommended only for ages 18+'
     if (await page.locator('button:has-text("Continue")').count() > 0) {
@@ -244,7 +269,7 @@ try {
       await page.waitForTimeout(2000);
     }
 
-    const { purchaseBtn, btnText } = button ?? await getPurchaseButton(page, mobile);
+    const { purchaseBtn, btnText } = state.button ?? await getPurchaseButton(page, mobile);
     let title;
     let bundle_includes;
     if (await page.locator('span:text-is("About Bundle")').count()) {
@@ -285,9 +310,9 @@ try {
       urls.push(baseUrl); // add base game to the list of games to claim
       urls.push(url); // add add-on itself again
     } else { // GET
-      // On mobile, Get itself can add the game without a checkout confirmation.
-      if (mobile && (cfg.dryrun || cfg.interactive && !await confirm())) {
-        console.log('  Skipping mobile claim before Get.');
+      // Get itself can add the game without a checkout confirmation, so ask before clicking it.
+      if (cfg.dryrun || cfg.interactive && !await confirm()) {
+        console.log(cfg.dryrun ? '  DRYRUN=1 -> Skip order!' : '  Skipping claim before Get.');
         notify_game.status = 'skipped';
         if (cfg.time) console.timeEnd('claim game');
         return;
@@ -310,19 +335,30 @@ try {
         await page.locator('button:has-text("Accept")').click();
       }).catch(_ => { });
 
-      // it then creates an iframe for the purchase
+      const libraryButton = mobile ? { visible: true, hasText: /^\s*in\s*library\s*$/i } : { hasText: /in library/i };
+      // Shown once the game is in the library, with or without a checkout.
+      const claimedSignals = state => [
+        page.locator('#launcher-onboard-install-prompt-title').waitFor({ state }),
+        page.locator('button:has-text("Yes, it\'s installed")').waitFor({ state }),
+        page.locator('text=Is Epic Games Launcher installed?').waitFor({ state }),
+        page.locator(BUY_BUTTON_SELECTOR).filter(libraryButton).waitFor({ state }),
+      ];
+
+      // it then creates an iframe for the purchase, or adds free games directly without checkout
       // PR #598: a cached display name may make Epic redirect to its login page instead
       // Promise.any: the losing waiter times out later without an unhandled rejection
       const outcome = await Promise.any([
         page.waitForSelector(CHECKOUT_IFRAME_SELECTOR).then(() => 'checkout'),
         page.waitForURL(LOGIN_REDIRECT).then(() => 'login'),
+        ...claimedSignals('visible').map(signal => signal.then(() => 'direct')),
       ]).catch(() => 'timeout');
       if (outcome == 'login') {
         console.error('  Session expired: Epic asks to sign in again before claiming.');
         throw new Error('epic-games session expired (redirected to /id/login on Get)');
       }
-      if (outcome == 'timeout') {
-        // 2026-12: Epic adds some mobile games (Horn Android/iOS) on Get without any checkout page
+      if (outcome != 'checkout') {
+        // 2026-12: Epic adds some games (Horn Android/iOS) on Get without any checkout page.
+        // The reload confirms the ownership, whether or not a signal was seen.
         await page.reload();
         const { btnText: textAfter } = await getPurchaseButton(page, mobile);
         if (textAfter != 'in library') throw new Error(`epic-games: no checkout page after clicking ${btnText}, button now reads "${textAfter}"`);
@@ -353,17 +389,6 @@ try {
       }).catch(_ => { });
 
       if (cfg.debug) await page.pause();
-      if (cfg.dryrun) {
-        console.log('  DRYRUN=1 -> Skip order!');
-        notify_game.status = 'skipped';
-        if (cfg.time) console.timeEnd('claim game');
-        return;
-      }
-      if (!mobile && cfg.interactive && !await confirm()) {
-        if (cfg.time) console.timeEnd('claim game');
-        return;
-      }
-
       // Playwright clicked before button was ready to handle event, https://github.com/vogler/free-games-claimer/issues/84#issuecomment-1474346591
       await iframe.locator('button:has-text("Add to library"):not(:has(.payment-loading--loading)), button:has-text("Place Order"):not(:has(.payment-loading--loading))').click({ delay: 11 });
 
@@ -389,15 +414,11 @@ try {
           console.error('  Failed to challenge captcha, please try again later.');
           await notify('epic-games: failed to challenge captcha. Please check.');
         }).catch(_ => { });
-        const libraryButton = mobile ? { visible: true, hasText: /^\s*in\s*library\s*$/i } : { hasText: /in library/i };
         await Promise.any([
-          page.locator('#launcher-onboard-install-prompt-title').waitFor({ state: 'attached' }),
-          page.locator('button:has-text("Yes, it\'s installed")').waitFor({ state: 'attached' }),
+          ...claimedSignals('attached'),
           page.locator('text=It\'s all yours').waitFor({ state: 'attached' }), // TODO Bundle: got stuck here, but normal game now as well
           page.locator('text=Download the Epic Games Launcher to play').waitFor({ state: 'attached' }),
-          page.locator('text=Is Epic Games Launcher installed?').waitFor({ state: 'attached' }),
           page.locator('text=Thank you').waitFor({ state: 'attached' }),
-          page.locator(BUY_BUTTON_SELECTOR).filter(libraryButton).waitFor({ state: 'attached' }),
         ]);
         game.status = 'claimed';
         game.time = datetime(); // claimed time overwrites failed/dryrun time

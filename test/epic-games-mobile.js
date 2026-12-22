@@ -115,3 +115,18 @@ test('a navigation error identifies the platform and preserves earlier results',
   assert.deepEqual(games, [{ title: 'android-game', url: 'https://store.epicgames.com/en-US/p/android-game' }]);
   assert.match(errors[0], /ios.*timed out/);
 });
+
+test('discovers mobile offers for the account country, DE when unknown', async t => {
+  t.mock.method(console, 'log', () => {});
+  const countries = [];
+  const page = {
+    ...pageWith({ data: [] }),
+    goto: async url => {
+      countries.push(new URL(url).searchParams.get('country'));
+    },
+    close: async () => {},
+  };
+  await getMobileGames({ newPage: async () => page }, undefined, 'FR');
+  await getMobileGames({ newPage: async () => page });
+  assert.deepEqual(countries, ['FR', 'FR', 'DE', 'DE']);
+});

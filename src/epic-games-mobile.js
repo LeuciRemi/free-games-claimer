@@ -1,8 +1,8 @@
 // following https://github.com/vogler/free-games-claimer/issues/474
 
-const discover = async (page, platform) => {
+const discover = async (page, platform, country) => {
   try {
-    const response = await page.goto(`https://egs-platform-service.store.epicgames.com/api/v2/public/discover/home?count=10&country=DE&locale=en&platform=${platform}&start=0&store=EGS`);
+    const response = await page.goto(`https://egs-platform-service.store.epicgames.com/api/v2/public/discover/home?count=10&country=${country}&locale=en&platform=${platform}&start=0&store=EGS`);
     const status = response?.status();
     if (status >= 400) throw new Error(`HTTP ${status}`);
     return JSON.parse(await page.innerText('body'));
@@ -43,8 +43,8 @@ const discover = async (page, platform) => {
 
 const isFreeClaim = option => option?.purchaseType === 'Claim' && option.price?.decimalPrice === 0;
 
-export const getPlatformGames = async (page, platform = 'android') => {
-  const json = await discover(page, platform);
+export const getPlatformGames = async (page, platform = 'android', country = 'DE') => {
+  const json = await discover(page, platform, country);
   const topics = Array.isArray(json?.data) ? json.data.filter(topic => topic?.type === 'freeGame') : [];
   if (!topics.length) {
     console.log(`Epic mobile (${platform}): no freeGame topic found.`);
@@ -74,13 +74,13 @@ export const getPlatformGames = async (page, platform = 'android') => {
   return games;
 };
 
-export const getMobileGames = async (context, onError = console.error) => {
+export const getMobileGames = async (context, onError = console.error, country) => {
   const page = await context.newPage();
   const games = [];
   try {
     for (const platform of ['android', 'ios']) {
       try {
-        games.push(...await getPlatformGames(page, platform));
+        games.push(...await getPlatformGames(page, platform, country));
       } catch (error) {
         onError(error.message);
       }

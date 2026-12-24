@@ -356,6 +356,13 @@ try {
         console.error('  Session expired: Epic asks to sign in again before claiming.');
         throw new Error('epic-games session expired (redirected to /id/login on Get)');
       }
+      if (outcome == 'timeout') {
+        // The reload below discards what Epic showed (captcha, error, ignored click), so capture it first.
+        const p = screenshot('no-checkout', `${game_id}_${filenamify(datetime())}.png`);
+        if (p) await page.screenshot({ path: p, timeout: 10000 })
+          .then(() => console.log('  No checkout page, saved a screenshot to', p))
+          .catch(e => console.error('  No checkout page, screenshot failed:', e.message));
+      }
       if (outcome != 'checkout') {
         // 2026-12: Epic adds some games (Horn Android/iOS) on Get without any checkout page.
         // The reload confirms the ownership, whether or not a signal was seen.

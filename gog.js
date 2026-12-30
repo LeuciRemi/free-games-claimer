@@ -8,6 +8,11 @@ const screenshot = (...a) => resolve(cfg.dir.screenshots, 'gog', ...a);
 
 const URL_CLAIM = 'https://www.gog.com/en';
 
+// PR #595: menu v3. Both buttons are always attached, exactly one is visible.
+const SIGN_IN_SELECTOR = 'button.menu-v3__top-bar-anonymous-only[gog-menu-v3-auth-action="login"]';
+const ACCOUNT_SELECTOR = 'button.menu-v3__top-bar-logged-in-only[gog-menu-v3-dropdown-trigger="user"]';
+const USERNAME_SELECTOR = '.menu-v3__mobile-nav-account-name'; // reads 'Account' until the name is loaded
+
 console.log(datetime(), 'started checking gog');
 
 const db = await jsonDb('gog.json', {});
@@ -48,11 +53,10 @@ try {
   await page.goto(URL_CLAIM, { waitUntil: 'domcontentloaded' }); // default 'load' takes forever
 
   // page.click('#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll').catch(_ => { }); // does not work reliably, solved by setting CookieConsent above
-  const signIn = page.locator('a:has-text("Sign in")').first();
-  // TODO for the below signIn.waitFor(), patchright failed most of the time with: locator.waitFor: JSHandles can be evaluated only in the context they were created!
-  // await Promise.any([signIn.waitFor(), page.waitForSelector('#menuUsername')]);
-  const username = page.locator('#menuUsername').first();
-  while (await signIn.isVisible() && !await username.isVisible()) {
+  const signIn = page.locator(SIGN_IN_SELECTOR);
+  const account = page.locator(ACCOUNT_SELECTOR);
+  await Promise.any([signIn.waitFor(), account.waitFor()]);
+  while (await signIn.isVisible() && !await account.isVisible()) {
     console.error('Not signed!');
     if (cfg.nowait) process.exit(1);
     await signIn.click();
@@ -90,7 +94,7 @@ try {
         notify('gog: got captcha during login. Please check.');
         // TODO solve reCAPTCHA?
       }).catch(_ => { });
-      await page.waitForSelector('#menuUsername');
+      await account.waitFor();
     } else {
       console.log('Waiting for you to login in the browser.');
       await notify('gog: no longer signed in and not enough options set for automatic login.');
@@ -100,10 +104,12 @@ try {
         process.exit(1);
       }
     }
-    await page.waitForSelector('#menuUsername');
+    await account.waitFor();
     if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
   }
-  user = await page.locator('#menuUsername').first().textContent(); // innerText is uppercase due to styling!
+  const username = page.locator(USERNAME_SELECTOR).filter({ hasNotText: /^\s*(Account)?\s*$/ });
+  await username.waitFor({ state: 'attached' });
+  user = (await username.textContent()).trim(); // innerText is uppercase due to styling!
   console.log(`Signed in as ${user}`);
   db.data[user] ||= {};
 
@@ -142,11 +148,14 @@ try {
         status = 'existed'; // same status text as for epic-games
         console.log('  Already in library! Nothing to claim.');
       } else {
-        console.log(response);
+        console.error('  Failed to claim:', response);
         status = message;
+        process.exitCode ||= 1;
       }
     }
-    db.data[user][title].status ||= status;
+    // PR #604: a retry replaces an error, but 'Already claimed' does not replace the original claim.
+    const game = db.data[user][title];
+    if (!['claimed', 'existed'].includes(game.status)) game.status = status;
     notify_games.push({ title, url, status });
 
     if (status == 'claimed' && !cfg.gog_newsletter) {

@@ -4,9 +4,10 @@ import { authenticator } from 'otplib';
 import chalk from 'chalk';
 import path from 'path';
 import { existsSync, writeFileSync } from 'fs';
-import { resolve, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
+import { resolve, dataDir, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
 import { getMobileButton, getMobileGames } from './src/epic-games-mobile.js';
+import { hasCaptcha, waitForCaptcha } from './src/epic-games-captcha.js';
 
 const getGameUrls = async (country, body) => {
   if (!body) {
@@ -39,6 +40,10 @@ const URL_LOGIN = 'https://www.epicgames.com/id/login?lang=en-US&noHostRedirect=
 const BUY_BUTTON_SELECTOR = 'button[data-testid="purchase-cta-button"], button[class*="_sidebarBuyButton"]';
 const CHECKOUT_IFRAME_SELECTOR = 'iframe[title="Checkout"], iframe[src*="checkout"], #webPurchaseContainer iframe';
 const LOGIN_REDIRECT = /epicgames\.com\/id\/login/;
+// Unattended runs (NOWAIT=1) stop claiming at the first captcha: the games left to claim by hand are written
+// to this file and the exit code tells the caller not to try again.
+const CAPTCHA_FILE = dataDir('epic-games-captcha.json');
+const CAPTCHA_EXIT_CODE = 10;
 
 const getPurchaseButton = async (page, mobile) => {
   if (mobile) return getMobileButton(page.locator(BUY_BUTTON_SELECTOR));
@@ -100,6 +105,12 @@ if (cfg.debug_network) {
 
 const notify_games = [];
 let user;
+let captchaSeen = false;
+const captchaGames = [];
+const leaveToUser = (title, url) => {
+  const platform = url.match(/-(android|ios)-/)?.[1];
+  captchaGames.push({ title: platform ? `${title} (${platform == 'ios' ? 'iOS' : 'Android'})` : title, url });
+};
 
 try {
   await context.addCookies([
@@ -298,6 +309,10 @@ try {
       notify_game.status = 'existed';
       game.status ??= 'existed'; // does not overwrite claimed or failed
       if (game.status.startsWith('failed')) game.status = 'manual'; // was failed but now it's claimed
+    } else if (captchaSeen) {
+      console.log('  Not in library yet! Left to you because of the captcha.');
+      leaveToUser(title, url);
+      notify_game.status = 'skipped';
     } else if (btnText == 'requires base game') {
       console.log('  Requires base game! Nothing to claim.');
       notify_game.status = 'requires base game';
@@ -347,11 +362,24 @@ try {
       // it then creates an iframe for the purchase, or adds free games directly without checkout
       // PR #598: a cached display name may make Epic redirect to its login page instead
       // Promise.any: the losing waiter times out later without an unhandled rejection
+      const waiting = new AbortController();
       const outcome = await Promise.any([
+        ...cfg.nowait ? [waitForCaptcha(page, { timeout: cfg.timeout, signal: waiting.signal }).then(() => 'captcha')] : [],
         page.waitForSelector(CHECKOUT_IFRAME_SELECTOR).then(() => 'checkout'),
         page.waitForURL(LOGIN_REDIRECT).then(() => 'login'),
         ...claimedSignals('visible').map(signal => signal.then(() => 'direct')),
       ]).catch(() => 'timeout');
+      waiting.abort();
+      const stopAtCaptcha = async () => {
+        console.error('  Got a captcha: no more claims in this run.');
+        const p = screenshot('captcha', `${game_id}_${filenamify(datetime())}.png`);
+        if (p) await page.screenshot({ path: p, timeout: 10000 }).catch(e => console.error('  Screenshot failed:', e.message));
+        captchaSeen = true;
+        leaveToUser(title, url);
+        game.status = notify_game.status = 'failed:captcha'; // becomes 'manual' once it is in the library
+        if (cfg.time) console.timeEnd('claim game');
+      };
+      if (outcome == 'captcha') return stopAtCaptcha();
       if (outcome == 'login') {
         console.error('  Session expired: Epic asks to sign in again before claiming.');
         throw new Error('epic-games session expired (redirected to /id/login on Get)');
@@ -432,6 +460,7 @@ try {
         console.log('  Claimed successfully!');
         // context.setDefaultTimeout(cfg.timeout);
       } catch (e) {
+        if (cfg.nowait && await hasCaptcha(page)) return stopAtCaptcha();
         if (mobile) process.exitCode ||= 1;
         console.log(e);
         // console.error('  Failed to claim! Try again if NopeCHA timed out. Click the extension to see if you ran out of credits (refill after 24h). To avoid captchas try to get a new IP or set a cookie from https://www.hcaptcha.com/accessibility');
@@ -453,8 +482,9 @@ try {
     try {
       await claimGame(url, mobile);
     } catch (error) {
-      if (!mobile || page.isClosed() || LOGIN_REDIRECT.test(page.url())) throw error;
-      console.error(`Epic mobile failed for ${url}:`, error.message);
+      if (!mobile && !captchaSeen || page.isClosed() || LOGIN_REDIRECT.test(page.url())) throw error;
+      console.error(`Epic ${mobile ? 'mobile ' : ''}failed for ${url}:`, error.message);
+      if (captchaSeen) leaveToUser(mobileTitles.get(url) || url.split('/').pop(), url);
       process.exitCode ||= 1;
       if (cfg.time) console.timeEnd('claim game');
     }
@@ -467,6 +497,10 @@ try {
 } finally {
   if (cfg.time) console.timeEnd('claim all games');
   await db.write(); // write out json db
+  if (captchaSeen && process.exitCode != 130) {
+    writeFileSync(CAPTCHA_FILE, JSON.stringify(captchaGames, null, 2));
+    process.exitCode = CAPTCHA_EXIT_CODE;
+  }
   if (notify_games.filter(g => g.status == 'claimed' || g.status == 'failed').length) { // don't notify if all have status 'existed', 'manual', 'requires base game', 'unavailable-in-region', 'skipped'
     notify(`epic-games (${user}):<br>${html_game_list(notify_games)}`);
   }
